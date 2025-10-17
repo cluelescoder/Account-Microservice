@@ -1,0 +1,62 @@
+pipeline {
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '5', daysToKeepStr: '7'))
+    }
+
+    agent {
+        kubernetes {
+            label "agent-${UUID.randomUUID().toString()}"
+            yamlFile "Account-Microservice/pipeline/jmeter.yaml"
+        }
+    }
+
+    stages {
+        stage('Clone Repository') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Run API Tests') {
+            steps {
+                container('jmeter-container') {
+                    script {
+                        sh '''
+                            mkdir -p Account-Microservice/jmeter/report
+                            rm -rf Account-Microservice/jmeter/report/*
+                            jmeter -n -t Account-Microservice/jmeter/test-plan.jmx \
+                            -l Account-Microservice/jmeter/results.jtl
+                            cat Account-Microservice/jmeter/results.jtl # Debugging step
+                            jmeter -g Account-Microservice/jmeter/results.jtl -o Account-Microservice/jmeter/report
+                            ls -lah Account-Microservice/jmeter/report/ # Debugging step
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Archive Test Reports') {
+            steps {
+                container('jmeter-container') {
+                    script {
+                        sh 'ls -lah Account-Microservice/jmeter/report/' // Debugging step
+                    }
+                }
+                archiveArtifacts artifacts: 'Account-Microservice/jmeter/report/**/*', fingerprint: true
+            }
+        }
+
+        stage('Publish JMeter Report') {
+            steps {
+                publishHTML([
+                    allowMissing: false,
+                    alwaysLinkToLastBuild: true,
+                    keepAll: true,
+                    reportDir: 'Account-Microservice/jmeter/report',
+                    reportFiles: 'index.html',
+                    reportName: 'JMeter Performance Report'
+                ])
+            }
+        }
+    }
+}

@@ -1,0 +1,133 @@
+pipeline {
+    options {
+        buildDiscarder(
+            logRotator(
+                numToKeepStr: '10',
+                daysToKeepStr: '7',
+                artifactDaysToKeepStr: '7',
+                artifactNumToKeepStr: '10'
+            )
+        )
+    }
+
+    agent {
+        kubernetes {
+            label "agent-${UUID.randomUUID().toString()}"
+            yamlFile "Account-Microservice/pipeline/agent.yaml"
+        }
+    }
+
+    environment {
+        GKE_CLUSTER_NAME = 'lloydsbank-cluster'
+        GKE_PROJECT = 'sap-2024novasdeblr-prd-mg'
+        GKE_ZONE = 'asia-south1'
+        DOCKER_REGISTRY = 'asia-south1-docker.pkg.dev/sap-2024novasdeblr-prd-mg/lloyds-docker-repo'
+        DOCKER_IMAGE_NAME = 'account-microservice-final-demo'
+        IMAGE_VERSION = "v${BUILD_NUMBER}"
+        FULL_IMAGE_PATH = "${DOCKER_REGISTRY}/${DOCKER_IMAGE_NAME}:${IMAGE_VERSION}"
+        SONARQUBE_URL = 'https://sonarqube.lloydsbankingservice.com'
+        SONARQUBE_TOKEN = credentials('jenkins-sonar')
+        TRIVY_INSTALL_URL = 'https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh'
+        TRIVY_TEMPLATE_URL = 'https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/html.tpl'
+        TRIVY_BINARY_PATH = './bin'
+    }
+
+    stages {
+        stage('Clone Repository') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Compile Code and Run Testcases') {
+            steps {
+                container('maven-container') {
+                    script {
+                        dir('Account-Microservice') {
+                            sh 'mvn clean install'
+                        }
+                    }
+                }
+            }
+            post {
+                 always {
+                      archiveArtifacts artifacts: 'Account-Microservice/target/site/jacoco/**', fingerprint: true
+                           publishHTML(target: [
+                                    allowMissing: false,
+                                    alwaysLinkToLastBuild: true,
+                                    keepAll: true,
+                                    reportDir: 'Account-Microservice/target/site/jacoco',
+                                    reportFiles: 'index.html',
+                                    reportName: 'JaCoCo Code Coverage Report'
+                           ])
+
+                           archiveArtifacts artifacts: 'Account-Microservice/target/site/serenity/**', fingerprint: true
+                                publishHTML(target: [
+                                    allowMissing: false,
+                                    alwaysLinkToLastBuild: true,
+                                    keepAll: true,
+                                    reportDir: 'Account-Microservice/target/site/serenity',
+                                    reportFiles: 'index.html',
+                                    reportName: 'BDD Test Report',
+                                    reportTitles: 'BDD Cucumber Test Results'
+                           ])
+                     }
+                }
+            }
+
+        stage('Build Docker Image') {
+            steps {
+                container('gcloud-docker') {
+                    script {
+                        sh "docker build -t ${FULL_IMAGE_PATH} ./Account-Microservice"
+                    }
+                }
+            }
+        }
+
+        stage('Run Trivy Scan') {
+            steps {
+                container('gcloud-docker') {
+                    script {
+                        echo "Running Trivy Scan on the Docker image..."
+                        sh '''
+                            set -e
+                            apt-get update && apt-get install -y curl
+                            TRIVY_INSTALL_URL="https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh"
+                            TRIVY_BINARY_PATH="./bin"
+                            curl -sfL  ${TRIVY_INSTALL_URL} | sh -s -- -b ${TRIVY_BINARY_PATH}
+                            export PATH=$PATH:$(pwd)/bin
+                            if ! trivy --version; then
+                               echo "Trivy installation failed, exiting..."
+                               exit 1
+                            fi
+                            mkdir -p trivy-reports
+                            curl -O ${TRIVY_TEMPLATE_URL}
+                            if [ -f html.tpl ]; then
+                                mv html.tpl trivy-reports/custom-html.tpl
+                            else
+                                echo "Failed to download Trivy HTML template, exiting..."
+                                exit 1
+                            fi
+                            trivy image --severity HIGH,CRITICAL --format template --template "@trivy-reports/custom-html.tpl" \
+                            -o trivy-reports/trivy-scan-report.html ${FULL_IMAGE_PATH}
+                        '''
+                    }
+                }
+            }
+            post {
+                always {
+                    echo "Publishing Trivy Scan Report..."
+                    publishHTML([
+                        allowMissing: false,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'trivy-reports',
+                        reportFiles: 'trivy-scan-report.html',
+                        reportName: 'Trivy Vulnerability Report'
+                    ])
+                }
+            }
+        }
+    }
+}
